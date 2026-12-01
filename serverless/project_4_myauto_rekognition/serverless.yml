@@ -1,0 +1,83 @@
+# Lecture 8 (optional): car photos from myauto.ge -> S3 -> Lambda -> AWS Rekognition -> DynamoDB.
+#
+#   myauto_manager.py download  -> downloaded_images/{car_id}/{car_id}_{n}.jpg   (your computer)
+#   myauto_manager.py upload    -> s3://myauto-images-<account>-dev/myauto/{car_id}/...
+#   S3 ObjectCreated (.jpg .jpeg .png) -> startProcessingMedia
+#       -> Rekognition DetectLabels + DetectText -> DynamoDB table rekognitionAnalysesDB
+#   myauto_manager.py results   -> reads the table
+#
+# One `serverless deploy` creates the bucket, the function with its S3 trigger and the table.
+# The function never writes back to the bucket, so an upload can't trigger it again.
+# The table name is fixed (rekognitionAnalysesDB, as the assignment asks), so deploy one stage only.
+#
+# Deploy:  cd serverless && npm install && npm run deploy:myauto
+# Remove:  empty the bucket first (aws s3 rm s3://<bucket> --recursive), then npm run remove:myauto
+
+service: myauto-rekognition
+
+frameworkVersion: "3"
+
+provider:
+  name: aws
+  runtime: python3.12
+  region: ${opt:region, 'us-east-1'}
+  stage: ${opt:stage, 'dev'}
+  memorySize: 256
+  timeout: 30
+  iam:
+    role: arn:aws:iam::${aws:accountId}:role/LabRole
+  environment:
+    DYNAMO_DB_TABLE: ${self:custom.tableName}
+
+custom:
+  tableName: rekognitionAnalysesDB
+  bucketName: myauto-images-${aws:accountId}-${sls:stage}
+
+package:
+  patterns:
+    - "!**"
+    - handler.py
+
+functions:
+  startProcessingMedia:
+    handler: handler.start_processing_media
+    events:
+      # myauto.ge photos are .jpg (the lecturer's handler only listened for .jpeg and .png)
+      - s3:
+          bucket: ${self:custom.bucketName}
+          event: s3:ObjectCreated:*
+          rules:
+            - suffix: .jpg
+      - s3:
+          bucket: ${self:custom.bucketName}
+          event: s3:ObjectCreated:*
+          rules:
+            - suffix: .jpeg
+      - s3:
+          bucket: ${self:custom.bucketName}
+          event: s3:ObjectCreated:*
+          rules:
+            - suffix: .png
+
+resources:
+  Resources:
+    AnalysesTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:custom.tableName}
+        # On demand: uploading a few hundred photos at once would throttle 1 provisioned WCU.
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: imageKey
+            AttributeType: S
+        KeySchema:
+          - AttributeName: imageKey
+            KeyType: HASH
+
+  Outputs:
+    MyAutoBucketName:
+      Description: Upload the myauto.ge photos here (python myauto_manager.py upload --bucket ...)
+      Value: ${self:custom.bucketName}
+    AnalysesTableName:
+      Description: DynamoDB table with the Rekognition results
+      Value: !Ref AnalysesTable

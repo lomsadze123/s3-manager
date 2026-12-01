@@ -98,6 +98,14 @@ with AWS S3 through boto3. I tried to keep the code simple and readable rather t
   bucket, sends it to the Hugging Face Inference API (or to API Ninjas object detection when the
   free Hugging Face credits are used up) and saves the model's answer in the DynamoDB table
   `hfImageResults-prod` (see [Hugging Face image upload](#hugging-face-image-upload-lecture-8))
+- **myauto.ge photos → S3 → Rekognition → DynamoDB (Lecture 8, optional):** `myauto_manager.py` is
+  an argparse script that downloads car photos from [myauto.ge](https://www.myauto.ge) (filters:
+  manufacturer, year, price, number of pages / cars / photos) into one folder per car and uploads
+  the folder **recursively** to S3. `serverless/project_4_myauto_rekognition/` (`npm run deploy:myauto`)
+  creates the bucket, a Lambda function that sends every uploaded photo to Rekognition
+  `DetectLabels` + `DetectText` (license plates, badges) and the DynamoDB table `rekognitionAnalysesDB`.
+  `results` prints what Rekognition found; a draw.io diagram is in the project folder (see
+  [myauto.ge photos → Rekognition](#myautoge-photos--rekognition-lecture-8-optional))
 - **Inspirational quotes:** `quote --inspire` prints a random quote from the
   [Quotable API](https://api.quotable.kurokeita.dev/), `quote --inspire "Nelson Mandela"` a quote by
   that author, and `quote BUCKET --inspire "Nelson Mandela" --save` also saves the quote as a `.json`
@@ -186,6 +194,7 @@ cp .env.example .env
 | `API_NINJAS_KEY` | for `detect` and `analyze` | Key from [api-ninjas.com](https://api-ninjas.com) (free, no bank card). `detect deploy` / `analyze deploy` copy it into the Lambda function's environment variables. The Lecture 8 upload project reads its own copy from `serverless/project_3_hf_upload/.env` |
 | `HF_API_TOKEN` | no | Hugging Face token, only for `detect ... --provider huggingface`. The Lecture 8 upload project reads its own copy from `serverless/project_3_hf_upload/.env` |
 | `LAMBDA_ROLE_ARN` | no | IAM role of the Lambda function. Empty: the account's `LabRole` (AWS Academy), or pass `--role-arn` |
+| `MYAUTO_BUCKET` | no | Default `--bucket` for `myauto_manager.py upload` / `run` (the `MyAutoBucketName` output of `npm run deploy:myauto`) |
 
 \* If the keys are not set, boto3 falls back to its normal credential lookup (for example
 `~/.aws/credentials` created by `aws configure`).
@@ -337,6 +346,13 @@ cd serverless/project_3_hf_upload && cp .env.example .env     # put HF_API_TOKEN
 cd .. && npm run deploy:hf                                    # API Gateway + 2 Lambdas + DynamoDB + S3
 #   -> GET - https://xyz789.execute-api.us-east-1.amazonaws.com/prod/   <- open it, pick image + model
 aws s3 rm s3://hf-image-uploads-<account-id>-prod --recursive && npm run remove:hf   # clean up
+
+# 12c. Lecture 8 (optional): myauto.ge photos -> S3 -> Rekognition -> DynamoDB (see "myauto.ge photos" below)
+cd serverless && npm run deploy:myauto && cd ..               # bucket + Lambda + table rekognitionAnalysesDB
+poetry run python myauto_manager.py download --pages 1 --limit 5 --max-photos 3 --zip
+poetry run python myauto_manager.py upload --bucket myauto-images-<account-id>-dev
+poetry run python myauto_manager.py results --limit 5         # labels + text found by Rekognition
+aws s3 rm s3://myauto-images-<account-id>-dev --recursive && cd serverless && npm run remove:myauto
 
 # 13. clean up (the bucket must be empty before deleting)
 poetry run s3-manager bucket delete my-unique-bucket-2026
@@ -782,7 +798,7 @@ s3-manager/
 │   │                        # query_celebrity, analyze_image, result_key, save_result
 │   └── events/              # sample S3 events for the Lambda console's Test tab (s3_put_sample.json)
 ├── serverless/        # Lectures 6 and 8, deployed with Serverless Framework v3 (run `npm install` here once)
-│   ├── package.json   # serverless@3 + npm scripts deploy:/remove: form, rekognition, hf
+│   ├── package.json   # serverless@3 + npm scripts deploy:/remove: form, rekognition, hf, myauto
 │   ├── project_1_form/          # Project 1: form -> API Gateway -> Lambda -> DynamoDB
 │   │   ├── serverless.yml       # the functions, API Gateway (GET / and POST /) and the DynamoDB table
 │   │   ├── handler.py           # lambda_handler, save_to_dynamodb, show_form, api_url, response
@@ -792,12 +808,17 @@ s3-manager/
 │   │   ├── serverless.yml       # the functions, S3 triggers, SNS topic and the DynamoDB table
 │   │   ├── handler.py           # start_processing_media, handle_label_detection, get_image_labels, ...
 │   │   └── events/              # sample S3 and SNS events (s3_put_image.json, sns_video_done.json, ...)
-│   └── project_3_hf_upload/     # Lecture 8: form -> API Gateway -> Lambda -> S3 + Hugging Face / API Ninjas + DynamoDB
-│       ├── serverless.yml       # the functions, API Gateway (GET / and POST /), DynamoDB table, S3 bucket
-│       ├── handler.py           # lambda_handler, query_image, query_huggingface, query_api_ninjas, save_to_dynamodb, show_form
-│       ├── .env.example         # HF_API_TOKEN=, API_NINJAS_KEY= (copy to .env, never committed)
-│       ├── static-web/          # index.html, css/style.css, js/upload.js, js/config.js
-│       └── events/              # sample API Gateway events (post_upload.json, get_form.json)
+│   ├── project_3_hf_upload/     # Lecture 8: form -> API Gateway -> Lambda -> S3 + Hugging Face / API Ninjas + DynamoDB
+│   │   ├── serverless.yml       # the functions, API Gateway (GET / and POST /), DynamoDB table, S3 bucket
+│   │   ├── handler.py           # lambda_handler, query_image, query_huggingface, query_api_ninjas, save_to_dynamodb, show_form
+│   │   ├── .env.example         # HF_API_TOKEN=, API_NINJAS_KEY= (copy to .env, never committed)
+│   │   ├── static-web/          # index.html, css/style.css, js/upload.js, js/config.js
+│   │   └── events/              # sample API Gateway events (post_upload.json, get_form.json)
+│   └── project_4_myauto_rekognition/  # Lecture 8 (optional): S3 -> Lambda -> Rekognition -> DynamoDB
+│       ├── serverless.yml       # the bucket + S3 triggers (.jpg/.jpeg/.png), function, table rekognitionAnalysesDB
+│       ├── handler.py           # start_processing_media, get_image_labels, get_image_text, put_analysis_in_db, ...
+│       ├── diagram.drawio       # structural diagram of the service (open with draw.io)
+│       └── events/              # sample S3 event (s3_put_car_image.json)
 ├── static_web_page/
 │   ├── index.html     # the simple site: a page with my first and last name
 │   ├── error.html     # custom 404 page for --error-document
@@ -806,6 +827,8 @@ s3-manager/
 ├── main.py            # python main.py ... runs the same CLI as the s3-manager command
 ├── vpc_manager.py     # standalone argparse script: create / list / destroy a VPC with N public +
 │                      # M private subnets (plan_subnets, create_infrastructure, list_vpcs, ...)
+├── myauto_manager.py  # standalone argparse script: download myauto.ge photos, upload them to S3
+│                      # recursively, show the Rekognition results (auto_page_n, upload_to_s3, ...)
 ├── tests/             # pytest unit tests for each module and the CLI (no AWS account needed)
 ├── .env.example       # template for the .env file
 ├── pyproject.toml     # project metadata and dependencies
@@ -1536,6 +1559,164 @@ aws s3 rm s3://hf-image-uploads-<account-id>-prod --recursive
 cd serverless && npm run remove:hf
 ```
 
+### myauto.ge photos → Rekognition (Lecture 8, optional)
+
+```mermaid
+flowchart LR
+  subgraph PC["Your computer"]
+    CLI["myauto_manager.py<br/>argparse + requests + boto3"]
+    DIR["downloaded_images/CAR_ID/*.jpg"]
+  end
+  subgraph WEB["myauto.ge"]
+    API["api2.myauto.ge<br/>/ka/products"]
+    IMG["static.my.ge<br/>car photos"]
+  end
+  subgraph AWS["AWS (serverless.yml, LabRole)"]
+    S3[("S3 bucket<br/>myauto-images-ACCOUNT-dev")]
+    L["Lambda<br/>startProcessingMedia"]
+    R["Rekognition<br/>DetectLabels + DetectText"]
+    D[("DynamoDB<br/>rekognitionAnalysesDB")]
+  end
+  CLI -- "1. listing JSON" --> API
+  CLI -- "2. photos" --> IMG
+  CLI -- "3. one folder per car" --> DIR
+  DIR -- "4. upload (recursive)" --> S3
+  S3 -- "5. ObjectCreated .jpg/.jpeg/.png" --> L
+  L -- "6. analyse" --> R
+  L -- "7. put_item" --> D
+  CLI -. "8. results" .-> D
+```
+
+The structural diagram for the assignment is
+`serverless/project_4_myauto_rekognition/diagram.drawio` (open it in [draw.io](https://app.diagrams.net)
+or the VS Code *Draw.io Integration* extension; *File → Export as → PNG* gives the picture). It also
+shows CloudFormation, CloudWatch Logs and the `LabRole` role. The Mermaid copy above renders on GitHub.
+
+**The four tasks and where they are:**
+
+| Task | Where |
+|---|---|
+| 1. argparse CLI that connects to my bucket and uploads the images recursively | `myauto_manager.py upload` → `upload_to_s3()` (walks every subfolder with `rglob`) |
+| 2. download images from myauto.ge with my own parameters | `myauto_manager.py download` (and `run` = download + upload) |
+| 3. Lambda: every uploaded image → Rekognition → DynamoDB `rekognitionAnalysesDB` | `serverless/project_4_myauto_rekognition/` (`handler.py` + `serverless.yml`) |
+| 4. structural diagram | `serverless/project_4_myauto_rekognition/diagram.drawio` + Mermaid above |
+
+`myauto_manager.py` is a separate script like `vpc_manager.py`, written with `argparse` because the
+assignment asks for it. It reuses `init_client()` and `bucket_exists()` from `src/s3_manager`, so the
+same `.env` credentials work. The download uses `requests` with a thread pool (no new dependency,
+the lecturer's script used `aiohttp`).
+Lecturer function names kept: `auto_page_n()`, `download_image()`, `upload_to_s3()` (script) and
+`start_processing_media()`, `get_image_labels()`, `make_item()` (Lambda).
+
+```bash
+# deploy first, it prints the bucket name (MyAutoBucketName)
+cd serverless && npm run deploy:myauto && cd ..
+
+# download: 2 pages, at most 10 cars, 3 photos each, Toyota (Mans id 41), 2015-2020, up to $15,000
+poetry run python myauto_manager.py download --pages 2 --limit 10 --max-photos 3 \
+    --manufacturer-id 41 --year-from 2015 --year-to 2020 --price-to 15000 --zip
+
+# upload the whole folder (recursively); --dry-run only lists the keys, --skip-existing
+# doesn't upload (and doesn't analyse again) what is already in the bucket
+poetry run python myauto_manager.py upload --bucket myauto-images-<account-id>-dev --dry-run
+poetry run python myauto_manager.py upload --bucket myauto-images-<account-id>-dev
+
+# or both in one go
+poetry run python myauto_manager.py run --bucket myauto-images-<account-id>-dev --limit 5
+
+# what Rekognition found
+poetry run python myauto_manager.py results --limit 5 [--car-id 123456]
+```
+
+| Argument | Action | Default | Meaning |
+|---|---|---|---|
+| `--pages N` | download, run | `1` | listing pages to read (about 15 cars each) |
+| `--limit N` | download, run | all | stop after N cars |
+| `--max-photos N` | download, run | all | at most N photos per car |
+| `--output-dir DIR` | download, run | `downloaded_images` | where to save; photos go to `DIR/{car_id}/{car_id}_{n}.jpg` |
+| `--size large\|thumbs` | download, run | `large` | photo size folder on `static.my.ge` |
+| `--zip` | download, run | off | also write `DIR.zip` (keeps the car folders) |
+| `--manufacturer-id ID` | download, run | all | myauto.ge manufacturer id (API parameter `Mans`) |
+| `--year-from` / `--year-to` | download, run | all | production year range (`ProdYearFrom` / `ProdYearTo`) |
+| `--price-from` / `--price-to` | download, run | all | price range in USD (`PriceFrom` / `PriceTo`, `CurrencyID=3`) |
+| `--bucket NAME` | upload, run | `MYAUTO_BUCKET` | the bucket from `npm run deploy:myauto` |
+| `--source-dir DIR` | upload | `downloaded_images` | folder to upload, with all subfolders |
+| `--prefix P` | upload, run | `myauto/` | key prefix: `myauto/{car_id}/{car_id}_{n}.jpg` |
+| `--skip-existing` | upload, run | off | `head_object` first, skip keys already in the bucket |
+| `--dry-run` | upload, run | off | print the keys, upload nothing |
+| `--workers N` | download, upload, run | `8` | parallel downloads / uploads |
+| `--table T` / `--limit N` / `--car-id ID` | results | `rekognitionAnalysesDB` / `10` / all | what to show |
+| `-v` / `--region` | before the action | off / `AWS_REGION` | debug logs / AWS region |
+
+The filters are sent to the API **and** checked again on our side (`filter_items()` compares
+`man_id`, `prod_year`, `price_usd` of every car), so they hold even if myauto.ge ignores a parameter.
+
+**The Lambda function** (`handler.start_processing_media`) runs for every new `.jpg`, `.jpeg` or
+`.png` (three S3 triggers, an S3 rule has only one suffix). It decodes the key, calls
+`DetectLabels` (at most 15 labels, at least 70 % confidence) and `DetectText`, and saves one item
+per image. The table key is `imageKey` (`bucket/key`), so uploading the same photo again replaces
+its item instead of adding a duplicate. An item looks like:
+
+```json
+{
+  "imageKey": "myauto-images-123456789012-dev/myauto/123456/123456_1.jpg",
+  "bucket": "myauto-images-123456789012-dev",
+  "key": "myauto/123456/123456_1.jpg",
+  "carId": "123456",
+  "sizeBytes": 184320,
+  "labels": [{"Name": "Car", "Confidence": 99.5, "Parents": ["Vehicle", "Transportation"], "Categories": ["Vehicles and Automotive"]}],
+  "labelNames": ["Car", "Wheel", "Tire", "Sedan"],
+  "detectedText": [{"Text": "AA-123-BB", "Confidence": 98.2}],
+  "labelModelVersion": "3.0",
+  "textModelVersion": "3.0",
+  "analyzedAt": "2026-12-01T12:00:00+00:00"
+}
+```
+
+Uploading many photos at once starts many Lambda runs at the same time, so:
+
+- the table is **on-demand** (`PAY_PER_REQUEST`): 1 provisioned write unit (the Lecture 6 table)
+  would throttle;
+- the Rekognition and DynamoDB clients use botocore's **adaptive retries** (up to 10 attempts),
+  so `ThrottlingException` waits and retries instead of failing;
+- a photo Rekognition can't read (`InvalidImageFormatException`, `ImageTooLargeException`) is
+  saved with `error` instead of failing again on every retry; other errors fail the run after the
+  remaining records are done, so Lambda retries the event.
+
+Nothing is written back to the bucket, so an upload runs the function exactly once (no recursive
+Lambda). Logs: Lambda console → `myauto-rekognition-dev-startProcessingMedia` → *Monitor* →
+*View CloudWatch logs*. Results: DynamoDB console → `rekognitionAnalysesDB` → *Explore table items*,
+or `myauto_manager.py results`. The table name is fixed (the assignment asks for exactly
+`rekognitionAnalysesDB`), so only one stage of this stack can be deployed at a time.
+
+Changes compared with the lecturer's scripts:
+
+| Lecturer | Here |
+|---|---|
+| `myauto_scrapper.py`: photo downloads sent without the browser headers | same headers for the API and the photos |
+| zip written with `arcname=file`: every photo in the root, names can clash | zip keeps `{car_id}/` folders |
+| all photos in one folder | one folder per car, so the upload is really recursive and the S3 keys carry the car id |
+| a half-written file looks like a finished download | written to `.part` first, renamed when complete; existing files skipped |
+| a Cloudflare page crashes `response.json()` | `MyAutoBlockedError` with a clear message, exit code 1 |
+| only download errors caught; an upload error per file printed | failures counted and listed, the rest keeps going, exit code 1 if any failed |
+| `handler.py`: only `.jpeg`, `.png` (myauto.ge photos are `.jpg`), extension from the encoded key | `.jpg` / `.jpeg` / `.png`, key decoded, extension lower-cased |
+| `DetectLabels` only, floats saved as strings | `DetectLabels` + `DetectText`, `Decimal` numbers |
+| random `uuid1` id → a re-upload creates a duplicate item | `imageKey` as table key |
+| provisioned 1/1 table | on-demand table |
+
+**myauto.ge and Cloudflare:** the site is behind Cloudflare's bot check. When it answers with its
+"Just a moment..." page (HTTP 403) instead of JSON, `download` stops with:
+`myauto.ge answered with HTTP 403 instead of JSON. That is usually Cloudflare's bot check ...`.
+Try again later or from another network. `upload` works with any folder of images, so the AWS
+part can still be tested (`upload --source-dir some/folder`).
+
+To remove it, empty the bucket first (CloudFormation can't delete a bucket with files in it):
+
+```bash
+aws s3 rm s3://myauto-images-<account-id>-dev --recursive
+cd serverless && npm run remove:myauto
+```
+
 ### Inspirational quotes
 
 `quotes.py` calls `https://api.quotable.kurokeita.dev/api/quotes/random` with `requests` (with the
@@ -1878,6 +2059,24 @@ What is covered:
   call, the 200-limit message, retry config passed to `init_client`, `--dry-run` creates nothing and
   with `--az` sends no request at all, created IDs printed, `list` output, `DependencyViolation` and
   "not found" messages); `init_client(config=...)` passed to `boto3.client`
+- `myauto_manager.py` (`tests/test_myauto_manager.py`, fake HTTP session and fake S3 / DynamoDB
+  clients): the lecturer's API query kept and the filters added (`Mans`, `ProdYearFrom/To`,
+  `PriceTo`); `filter_items()` checking manufacturer, year and price again and keeping cars with
+  unknown values; photo URLs (`large` / `thumbs`, `--max-photos`); a 403 and an HTML page → the
+  Cloudflare message; `--limit`, no duplicate cars, cars without photos skipped, stop at an empty
+  page; one folder per car, a second run skipping everything, an HTML answer for a photo rejected
+  with no file left, failures counted; the zip keeping `{car_id}/` folders; `collect_images()`
+  (subfolders, `.JPEG`, `.txt` and hidden folders skipped); `s3_key()` prefixes; uploads with the
+  right key and Content-Type, a missing bucket / folder refused, `--skip-existing`, `--dry-run`
+  uploading nothing, one failed file not stopping the others; `results` deserializing DynamoDB items
+  with `--limit` and `--car-id`; argparse defaults and bad values, `--bucket` / `MYAUTO_BUCKET`,
+  a reversed year range, `run` downloading then uploading, AWS errors → exit code 1
+- Lecture 8 optional Lambda (`tests/test_myauto_rekognition_handler.py`, `handler.py` loaded from
+  its file with fake Rekognition and DynamoDB clients): the sample event, `car_id_from_key()`, both
+  `DetectLabels` and `DetectText` called for the S3 object, the item shape (`imageKey`, `carId`,
+  `Decimal` numbers, only `LINE` text, no `ResponseMetadata`), a URL-encoded key decoded, non-images
+  skipped, an unreadable image saved with `error`, a failing image raised after the other images
+  were saved, and `serverless.yml` using the table name `rekognitionAnalysesDB` and all three suffixes
 
 I also tested all commands manually against a real AWS account.
 
@@ -1904,6 +2103,20 @@ I also tested all commands manually against a real AWS account.
   limit), a `GET /results` page listing earlier uploads, and drawing the DETR boxes on the image
 
 ## Troubleshooting
+
+**`myauto_manager.py download` says `myauto.ge answered with HTTP 403 ... Cloudflare's bot check`.**
+myauto.ge blocked the request with its "Just a moment..." page. Wait a bit and try again, or use
+another network (e.g. phone hotspot). The AWS part can be tested without it:
+`python myauto_manager.py upload --source-dir <any folder with .jpg files> --bucket ...`.
+
+**Photos are in the bucket but `myauto_manager.py results` shows nothing.**
+Check that the keys end in `.jpg` / `.jpeg` / `.png` (S3 suffix rules are case-sensitive, so
+`.JPG` doesn't trigger) and look at the logs: Lambda console → `myauto-rekognition-dev-startProcessingMedia`
+→ *Monitor* → *View CloudWatch logs*. `ThrottlingException` after all retries means too many photos
+at once: upload with fewer `--workers`, then `upload --skip-existing` won't re-upload the rest.
+
+**`npm run remove:myauto` fails with `The bucket you tried to delete is not empty`.**
+Empty it first: `aws s3 rm s3://myauto-images-<account-id>-dev --recursive`.
 
 **The website shows `403 Forbidden`.**
 The files are not public. Block Public Access may be on at the account level (S3 console →
