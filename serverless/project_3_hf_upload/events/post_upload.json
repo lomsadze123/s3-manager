@@ -1,0 +1,16 @@
+{
+  "resource": "/",
+  "path": "/",
+  "httpMethod": "POST",
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "requestContext": {
+    "domainName": "abc123.execute-api.us-east-1.amazonaws.com",
+    "stage": "prod",
+    "httpMethod": "POST",
+    "path": "/prod/"
+  },
+  "body": "{\"model\": \"google/vit-base-patch16-224\", \"fileName\": \"pixel.png\", \"contentType\": \"image/png\", \"image\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=\"}",
+  "isBase64Encoded": false
+}

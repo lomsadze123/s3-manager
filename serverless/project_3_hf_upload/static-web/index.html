@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Hugging Face Image Upload</title>
+    <link rel="stylesheet" href="css/style.css" />
+  </head>
+
+  <body>
+    <main class="card">
+      <h1>Hugging Face Image Upload</h1>
+      <p class="subtitle">
+        Pick an image and a model. The image is saved to S3, the model's answer to DynamoDB.
+      </p>
+
+      <form id="uploadForm" novalidate>
+        <label class="dropzone" for="image" id="dropzone">
+          <input id="image" name="image" type="file" accept="image/jpeg,image/png,image/gif,image/webp" required />
+          <img id="preview" alt="" hidden />
+          <span id="dropzoneText">Click to choose an image or drop it here<br /><small>JPEG, PNG, GIF or WEBP, up to 4 MB</small></span>
+        </label>
+
+        <label for="model">Model</label>
+        <select id="model" name="model" required></select>
+
+        <button id="submitButton" type="submit">
+          <span class="spinner" hidden></span>
+          <span class="button-text">Submit</span>
+        </button>
+      </form>
+
+      <div id="message" class="message" role="status" hidden></div>
+
+      <section id="result" class="result" hidden>
+        <h2>Result</h2>
+        <dl class="meta">
+          <dt>Record id</dt><dd id="resultId"></dd>
+          <dt>S3 key</dt><dd id="resultKey"></dd>
+          <dt>Model</dt><dd id="resultModel"></dd>
+        </dl>
+        <ul id="labels" class="labels"></ul>
+        <details>
+          <summary>Raw JSON from the model</summary>
+          <pre id="rawJson"></pre>
+        </details>
+      </section>
+    </main>
+
+    <script src="js/config.js"></script>
+    <script src="js/upload.js"></script>
+  </body>
+</html>

@@ -92,6 +92,12 @@ with AWS S3 through boto3. I tried to keep the code simple and readable rather t
   label job. When the job is done, Rekognition notifies SNS, which runs a second Lambda function. Both
   save the labels in the DynamoDB table `rekognitionAnalyzeDB-dev` (see
   [Image and video analysis with Rekognition](#image-and-video-analysis-with-rekognition-lecture-6-project-2))
+- **Hugging Face image upload (Lecture 8):** `serverless/project_3_hf_upload/` (`npm run deploy:hf`)
+  is an HTML / CSS / JS page where you pick an image and a Hugging Face model. Submit sends it through
+  API Gateway (`HuggingFaceUploadAPI`) to a Lambda function that saves the image to a private S3
+  bucket, sends it to the Hugging Face Inference API (or to API Ninjas object detection when the
+  free Hugging Face credits are used up) and saves the model's answer in the DynamoDB table
+  `hfImageResults-prod` (see [Hugging Face image upload](#hugging-face-image-upload-lecture-8))
 - **Inspirational quotes:** `quote --inspire` prints a random quote from the
   [Quotable API](https://api.quotable.kurokeita.dev/), `quote --inspire "Nelson Mandela"` a quote by
   that author, and `quote BUCKET --inspire "Nelson Mandela" --save` also saves the quote as a `.json`
@@ -177,8 +183,8 @@ cp .env.example .env
 | `AWS_SESSION_TOKEN` | no | Only for temporary credentials (e.g. AWS Academy / Learner Lab). Leave empty for IAM user keys. |
 | `AWS_REGION` | no | Region for new buckets, e.g. `eu-central-1` (default: `us-east-1`) |
 | `S3_ENDPOINT_URL` | no | Endpoint of an S3-compatible service, e.g. `http://localhost:9000` for MinIO. Leave empty for AWS. |
-| `API_NINJAS_KEY` | for `detect` and `analyze` | Key from [api-ninjas.com](https://api-ninjas.com) (free, no bank card). `detect deploy` / `analyze deploy` copy it into the Lambda function's environment variables. |
-| `HF_API_TOKEN` | no | Hugging Face token, only for `detect ... --provider huggingface` |
+| `API_NINJAS_KEY` | for `detect` and `analyze` | Key from [api-ninjas.com](https://api-ninjas.com) (free, no bank card). `detect deploy` / `analyze deploy` copy it into the Lambda function's environment variables. The Lecture 8 upload project reads its own copy from `serverless/project_3_hf_upload/.env` |
+| `HF_API_TOKEN` | no | Hugging Face token, only for `detect ... --provider huggingface`. The Lecture 8 upload project reads its own copy from `serverless/project_3_hf_upload/.env` |
 | `LAMBDA_ROLE_ARN` | no | IAM role of the Lambda function. Empty: the account's `LabRole` (AWS Academy), or pass `--role-arn` |
 
 \* If the keys are not set, boto3 falls back to its normal credential lookup (for example
@@ -325,6 +331,12 @@ npm run deploy:rekognition                                    # bucket + 2 Lambd
 cd .. && poetry run s3-manager object upload ./photo.jpg rekognition-media-<account-id>-dev
 #   -> a few seconds later the labels are in the DynamoDB table rekognitionAnalyzeDB-dev
 cd serverless && npm run remove:form                          # deletes the API, functions and table
+
+# 12b. Lecture 8: image + Hugging Face model form (see "Hugging Face image upload" below)
+cd serverless/project_3_hf_upload && cp .env.example .env     # put HF_API_TOKEN and API_NINJAS_KEY in .env
+cd .. && npm run deploy:hf                                    # API Gateway + 2 Lambdas + DynamoDB + S3
+#   -> GET - https://xyz789.execute-api.us-east-1.amazonaws.com/prod/   <- open it, pick image + model
+aws s3 rm s3://hf-image-uploads-<account-id>-prod --recursive && npm run remove:hf   # clean up
 
 # 13. clean up (the bucket must be empty before deleting)
 poetry run s3-manager bucket delete my-unique-bucket-2026
@@ -673,6 +685,22 @@ with the CLI). The lecture's function names are kept:
 | `make_item()`, `put_labels_in_db()` | `serverless/project_2_rekognition/handler.py` | floats → `Decimal`, save one item per file in DynamoDB |
 | `media_extension()` | `serverless/project_2_rekognition/handler.py` | lower-case extension of the decoded key |
 
+Lecture 8 (`serverless/project_3_hf_upload/`, `npm run deploy:hf`). The names of the lecturer's
+`lecture_8/lambda_function.py` are kept:
+
+| Function | File | What it does |
+|---|---|---|
+| `lambda_handler()` | `serverless/project_3_hf_upload/handler.py` | `POST /`: validate → image to S3 → model → result to DynamoDB (200 / 400 / 500 / 502) |
+| `query_image()` | `serverless/project_3_hf_upload/handler.py` | the lecturer's router: `api-ninjas/objectdetection` → API Ninjas, every other model → Hugging Face |
+| `query_huggingface()` | `serverless/project_3_hf_upload/handler.py` | `urllib3` POST of the image bytes to `router.huggingface.co/hf-inference/models/<model>` with the Bearer token |
+| `query_api_ninjas()` | `serverless/project_3_hf_upload/handler.py` | multipart POST (field `image`) to `api.api-ninjas.com/v1/objectdetection` with `X-Api-Key` |
+| `provider_of()`, `missing_credentials()`, `error_message()` | `serverless/project_3_hf_upload/handler.py` | which service runs a model, its key configured?, the 502 text (402 → "credits are used up, pick API Ninjas") |
+| `save_to_dynamodb()` | `serverless/project_3_hf_upload/handler.py` | one upload → one item (`id`, `model`, `provider`, `bucket`, `imageKey`, `status`, `providerStatus`, `result` with `Decimal` scores, `resultRaw`, timestamps) |
+| `upload_to_s3()`, `safe_file_name()` | `serverless/project_3_hf_upload/handler.py` | `put_object` to `uploads/<id>/<clean file name>` |
+| `validate_request()`, `decode_image()`, `detect_image_type()` | `serverless/project_3_hf_upload/handler.py` | allowed model, base64, ≤ 4 MB, real JPEG / PNG / GIF / WEBP by magic bytes |
+| `show_form()`, `api_url()` | `serverless/project_3_hf_upload/handler.py` | `GET /`: the page with CSS, JS, API URL and the model list (`MODELS`) written in |
+| `response()`, `read_body()`, `to_dynamodb_value()` | `serverless/project_3_hf_upload/handler.py` | API Gateway answer with CORS, JSON body parsing, floats → `Decimal` |
+
 The script's `-u_t put_object` and `-u_t multipart_upload` were already here as `--method small`
 and `--method large`, and `-l_v` as `object file -ver`.
 
@@ -753,17 +781,23 @@ s3-manager/
 │   ├── image_analysis.py    # the Lambda function: lambda_handler, read_image, query_api_ninjas,
 │   │                        # query_celebrity, analyze_image, result_key, save_result
 │   └── events/              # sample S3 events for the Lambda console's Test tab (s3_put_sample.json)
-├── serverless/        # Lecture 6, deployed with Serverless Framework v3 (run `npm install` here once)
-│   ├── package.json   # serverless@3 + npm scripts deploy:form, remove:form, deploy:rekognition, remove:rekognition
+├── serverless/        # Lectures 6 and 8, deployed with Serverless Framework v3 (run `npm install` here once)
+│   ├── package.json   # serverless@3 + npm scripts deploy:/remove: form, rekognition, hf
 │   ├── project_1_form/          # Project 1: form -> API Gateway -> Lambda -> DynamoDB
 │   │   ├── serverless.yml       # the functions, API Gateway (GET / and POST /) and the DynamoDB table
 │   │   ├── handler.py           # lambda_handler, save_to_dynamodb, show_form, api_url, response
 │   │   ├── static-web/          # index.html (the lecture's form), js/form.js, js/config.js
 │   │   └── events/              # sample API Gateway events (post_form.json, get_form.json)
-│   └── project_2_rekognition/   # Project 2: S3 -> Lambda -> Rekognition (-> SNS -> Lambda) -> DynamoDB
-│       ├── serverless.yml       # the functions, S3 triggers, SNS topic and the DynamoDB table
-│       ├── handler.py           # start_processing_media, handle_label_detection, get_image_labels, ...
-│       └── events/              # sample S3 and SNS events (s3_put_image.json, sns_video_done.json, ...)
+│   ├── project_2_rekognition/   # Project 2: S3 -> Lambda -> Rekognition (-> SNS -> Lambda) -> DynamoDB
+│   │   ├── serverless.yml       # the functions, S3 triggers, SNS topic and the DynamoDB table
+│   │   ├── handler.py           # start_processing_media, handle_label_detection, get_image_labels, ...
+│   │   └── events/              # sample S3 and SNS events (s3_put_image.json, sns_video_done.json, ...)
+│   └── project_3_hf_upload/     # Lecture 8: form -> API Gateway -> Lambda -> S3 + Hugging Face / API Ninjas + DynamoDB
+│       ├── serverless.yml       # the functions, API Gateway (GET / and POST /), DynamoDB table, S3 bucket
+│       ├── handler.py           # lambda_handler, query_image, query_huggingface, query_api_ninjas, save_to_dynamodb, show_form
+│       ├── .env.example         # HF_API_TOKEN=, API_NINJAS_KEY= (copy to .env, never committed)
+│       ├── static-web/          # index.html, css/style.css, js/upload.js, js/config.js
+│       └── events/              # sample API Gateway events (post_upload.json, get_form.json)
 ├── static_web_page/
 │   ├── index.html     # the simple site: a page with my first and last name
 │   ├── error.html     # custom 404 page for --error-document
@@ -1408,6 +1442,100 @@ aws s3 rm s3://rekognition-media-<account-id>-dev --recursive
 cd serverless && npm run remove:rekognition
 ```
 
+### Hugging Face image upload (Lecture 8)
+
+```text
+browser ──GET /──▶ API Gateway ──▶ showForm ──▶ upload page (HTML + CSS + JS, API URL + model list written in)
+
+browser ──POST / {model, fileName, image: base64}──▶ API Gateway ──▶ uploadImage (lambda_handler)
+                                                                      ├─▶ S3        uploads/<id>/<file name>
+                                                                      ├─▶ Hugging Face Inference API (<model>)
+                                                                      │   or API Ninjas object detection
+                                                                      └─▶ DynamoDB  hfImageResults-prod
+browser ◀── {id, model, provider, imageKey, result} ──────────────────┘
+```
+
+`serverless/project_3_hf_upload/serverless.yml` creates the REST API `HuggingFaceUploadAPI` (stage
+`prod`, `GET /` and `POST /`, CORS on), the two functions (LabRole, Python 3.12, timeout 29 s because
+API Gateway gives up after 29 s), the DynamoDB table `hfImageResults-prod` and the private bucket
+`hf-image-uploads-<account-id>-prod` (Block Public Access on). The keys come from
+`serverless/project_3_hf_upload/.env` (`useDotenv: true`). Both are optional at deploy time; a model
+whose key is missing answers with a clear 500, so the page also works with only one of them:
+
+```bash
+cd serverless/project_3_hf_upload
+cp .env.example .env
+# HF_API_TOKEN=hf_...      huggingface.co → Settings → Access Tokens, "Read"
+# API_NINJAS_KEY=...       api-ninjas.com → My Account (the same key as for detect / analyze)
+cd .. && npm install && npm run deploy:hf
+```
+
+Open the `GET` URL from the deploy output, choose an image (drop it on the box or click it), pick a
+model and press **Submit**. The page shows the labels with their scores, the DynamoDB record id, the
+S3 key and the raw JSON.
+
+**How the image travels.** The page reads the file with `FileReader.readAsDataURL` and sends JSON
+with the image as base64. That way API Gateway needs no binary media types setup, and the Lambda gets
+the bytes with `base64.b64decode`. Base64 makes the data 4/3 bigger and a synchronous Lambda call is
+limited to 6 MB, so images are limited to **4 MB** (checked in the page and again in the Lambda).
+
+**Models.** `MODELS` in `handler.py` (the Hugging Face models in `HF_MODELS` plus API Ninjas) is the
+only list: `show_form` writes it into the page for the dropdown and `lambda_handler` refuses any
+other model, so nobody can make the function call an arbitrary model with my token. To offer a new
+Hugging Face model, add it to `HF_MODELS` and deploy again.
+
+| Model | Task | Answer |
+|---|---|---|
+| `facebook/detr-resnet-50` | object detection (the lecturer's model) | `[{label, score, box}]` |
+| `google/vit-base-patch16-224` | image classification | `[{label, score}]` |
+| `microsoft/resnet-50` | image classification | `[{label, score}]` |
+| `Falconsai/nsfw_image_detection` | safe / NSFW check | `[{label: "normal" / "nsfw", score}]` |
+| `api-ninjas/objectdetection` | object detection on API Ninjas (the lecturer's other provider) | `[{label, confidence: "0.97", bounding_box}]` |
+
+**Why API Ninjas too.** Hugging Face's Inference Providers only give free accounts a small monthly
+credit. When it is used up, every Hugging Face model answers `402` ("Purchase pre-paid credits to
+continue using Inference Providers"). The lecturer's `lambda_function.py` already had API Ninjas as
+the other `PROVIDER`; here it is one more choice in the dropdown, so the whole pipeline (S3,
+DynamoDB, the page) keeps working without paying. A 402 is still saved (`status: "error"`,
+`providerStatus: 402`), and the page says to pick API Ninjas or wait for the monthly reset.
+
+**What is saved.** The image is saved before the model is called, and a DynamoDB item is written
+for every accepted upload, also when the model fails (`status: "error"`, the error in `result`,
+the page shows a 502 with the reason). An item looks like `{id, model, provider: "Hugging Face",
+bucket, imageKey, fileName, contentType, status: "ok", providerStatus: 200, result: [{label: "tabby,
+tabby cat", score: 0.93}], resultRaw, createdAt, updatedAt}`. Scores are stored as `Decimal` because boto3 refuses `float` for DynamoDB (the lecturer's
+`json.loads(..., parse_float=Decimal)` trick); `resultRaw` keeps the exact JSON text.
+
+**Checking it in the console:** S3 → `hf-image-uploads-<account-id>-prod` → `uploads/<id>/`;
+DynamoDB → `hfImageResults-prod` → *Explore table items*; CloudWatch → log group
+`/aws/lambda/hf-image-upload-prod-uploadImage`, or `cd project_3_hf_upload &&
+../node_modules/.bin/serverless logs -f uploadImage`. Without the browser:
+`../node_modules/.bin/serverless invoke -f uploadImage -p events/post_upload.json` (a 1×1 PNG; it
+gets a real answer from Hugging Face, or the 402 when the credits are used up).
+
+Changes compared with the lecture code:
+
+| Lecture (`lecture_8/lambda_function.py`) | Here |
+|---|---|
+| triggered by an S3 upload, the image is downloaded again with `download_fileobj` | triggered by the form through API Gateway; the Lambda gets the bytes and uploads them itself, so the function is not run again by its own upload (no run-away loop) |
+| one fixed model (`facebook/detr-resnet-50`), the provider fixed by the `PROVIDER` variable | the user picks a model in the page (4 Hugging Face models or API Ninjas); `query_image()` routes it, the Lambda only accepts models in `MODELS` |
+| a token as the default value of `HF_API_TOKEN` in the code | no default; the token comes from `.env` (not committed), a missing token is a clear 500 |
+| `Content-Type: image/jpeg` for every file | the real type, found from the file's first bytes (python-magic needs libmagic, which Lambda doesn't have) |
+| no file checks | model, base64, size and image type checked before anything is saved (400 with the reasons) |
+| `datetime.utcnow()` (deprecated), `uuid1` (contains the MAC address) | `datetime.now(timezone.utc)`, `uuid4` |
+| a Hugging Face error is saved as if it were a result | `status: "ok"` / `"error"` in the item, 502 to the page |
+| DynamoDB table and bucket made by hand | created by `serverless.yml` |
+
+The token ends up as a plain Lambda environment variable, which is fine for the lab. In production I
+would put it in SSM Parameter Store or Secrets Manager and read it at start-up.
+
+To remove it, empty the bucket first (CloudFormation can't delete a bucket with files in it):
+
+```bash
+aws s3 rm s3://hf-image-uploads-<account-id>-prod --recursive
+cd serverless && npm run remove:hf
+```
+
 ### Inspirational quotes
 
 `quotes.py` calls `https://api.quotable.kurokeita.dev/api/quotes/random` with `requests` (with the
@@ -1720,6 +1848,20 @@ What is covered:
   confidences, `.JPG` processed, `.mp4` starting a job with the SNS topic and role, other files
   skipped, a finished video job read page by page (`NextToken`) and saved as a summary, a failed job
   not saved, `make_item()` on nested data, and the summary's order
+- Lecture 8 upload functions (`tests/test_serverless_hf_upload.py`, `serverless/project_3_hf_upload/handler.py`
+  loaded from its file with fake S3, DynamoDB and `urllib3` clients): a valid upload sent to S3 (key
+  `uploads/<id>/<name>`, real content type), to the Hugging Face URL of the chosen model with the
+  Bearer token, and saved to DynamoDB with `Decimal` scores and `resultRaw`; JPEG / PNG / GIF / WEBP
+  found from their bytes; a data URL prefix accepted; an unknown model, bad base64, an empty image,
+  a non-image file and a file over 4 MB → 400 with nothing saved or sent; a body that is not a JSON
+  object → 400; a base64 body decoded; unsafe file names cleaned (`../../etc/passwd` → `passwd`);
+  a Hugging Face error, a text answer and a timeout saved with `status: "error"` → 502; a 402
+  (credits used up) → a message pointing to API Ninjas with `providerStatus: 402` saved; the API
+  Ninjas model sent to `v1/objectdetection` as multipart with `X-Api-Key` (and never the Hugging Face
+  token), saved with `provider: "API Ninjas"`, working without a Hugging Face token, and its errors
+  named "API Ninjas returned an error"; a missing token or key → 500 before anything happens; S3 and
+  DynamoDB errors → 500; the CORS header; `GET /` with the CSS,
+  JS, API URL and model list written in; and the page having every tag and id the code needs
 - `vpc_manager.py` (`tests/test_vpc.py`, fake EC2 client): argparse types (counts ≥ 0, `--az-count`
   ≥ 1, `24` and `/24`); `plan_subnets()` (default 1 + 1, N + M sequential blocks inside the VPC that
   never overlap, only public / only private, exactly 200 allowed, 201 and 0 rejected, `--subnet-prefix`,
@@ -1758,6 +1900,8 @@ I also tested all commands manually against a real AWS account.
   a `GET /submissions` route to read the saved forms
 - Lecture 6 Rekognition: text (`DetectText`) and face (`DetectFaces`) detection next to the labels,
   and a dead-letter queue for uploads the function could not process
+- Lecture 8 upload: a presigned S3 URL so the browser uploads big images straight to S3 (no 4 MB
+  limit), a `GET /results` page listing earlier uploads, and drawing the DETR boxes on the image
 
 ## Troubleshooting
 
@@ -1829,6 +1973,25 @@ deploy output instead.
 **`npm run remove:rekognition` fails with `The bucket you tried to delete is not empty`.**
 CloudFormation doesn't delete files. Run `aws s3 rm s3://rekognition-media-<account-id>-dev
 --recursive` first, then remove again.
+
+**The upload page says `The server has no Hugging Face token configured` (or no API Ninjas key).**
+`serverless/project_3_hf_upload/.env` is missing or has no value for that key. Create it from
+`.env.example` and run `npm run deploy:hf` again (the key is copied into the Lambda at deploy time).
+
+**The upload page says `Hugging Face credits are used up (402)`.**
+The account's free monthly Inference Providers credit is spent (huggingface.co → Settings →
+Billing shows the usage). Pick **Object detection (API Ninjas)** in the dropdown, wait for the
+monthly reset, or add credits / PRO on Hugging Face.
+
+**The upload page says `Hugging Face returned an error (503)` with `Model ... is currently loading`.**
+Free Hugging Face models are unloaded when nobody uses them; the first call starts them (HTTP 503).
+Wait the `estimated_time` seconds and submit again. `401` means a wrong or expired token: fix `.env`
+and deploy again. `404` / `410` means Hugging Face doesn't serve that model on its free inference
+API any more: replace it in `HF_MODELS`. `API Ninjas returned an error (400)` with `Invalid API Key`
+means a wrong `API_NINJAS_KEY` in `.env`.
+
+**`npm run remove:hf` fails with `The bucket you tried to delete is not empty`.**
+Run `aws s3 rm s3://hf-image-uploads-<account-id>-prod --recursive` first, then remove again.
 
 **Images get labels, but a video never shows up in DynamoDB.**
 Check `startProcessingMedia`'s logs (`serverless logs -f startProcessingMedia`). An

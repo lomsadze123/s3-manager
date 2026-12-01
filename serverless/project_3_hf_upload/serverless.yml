@@ -1,0 +1,98 @@
+# Lecture 8: upload an image + pick a Hugging Face model in a form.
+#   browser -> API Gateway (REST API "HuggingFaceUploadAPI") -> Lambda -> S3 (image)
+#                                                                   -> Hugging Face (inference)
+#                                                                   -> DynamoDB (result)
+#
+# One `serverless deploy` creates everything: both Lambda functions, the API Gateway
+# (GET / shows the upload page, POST / handles the upload, CORS on), the DynamoDB table
+# and the private S3 bucket for the images.
+#
+# Keys are read from the .env file next to this file (see .env.example) or from the shell:
+#   HF_API_TOKEN   - for the Hugging Face models
+#   API_NINJAS_KEY - for "api-ninjas/objectdetection" (when the Hugging Face credits are used up)
+# Both are optional at deploy time; a model whose key is missing answers with a clear 500.
+#
+# Deploy:  cd serverless && npm install && npm run deploy:hf
+# Remove:  empty the bucket first (aws s3 rm s3://<bucket> --recursive), then npm run remove:hf
+
+service: hf-image-upload
+
+frameworkVersion: "3"
+
+useDotenv: true
+
+provider:
+  name: aws
+  runtime: python3.12
+  region: ${opt:region, 'us-east-1'}
+  stage: ${opt:stage, 'prod'}
+  apiName: HuggingFaceUploadAPI
+  memorySize: 256
+  timeout: 29 # API Gateway waits at most 29 s for the Lambda
+  iam:
+    role: arn:aws:iam::${aws:accountId}:role/LabRole
+  environment:
+    DYNAMO_DB_TABLE: ${self:custom.tableName}
+    UPLOAD_BUCKET: ${self:custom.bucketName}
+    HF_API_TOKEN: ${env:HF_API_TOKEN, ''}
+    API_NINJAS_KEY: ${env:API_NINJAS_KEY, ''}
+
+custom:
+  tableName: hfImageResults-${sls:stage}
+  bucketName: hf-image-uploads-${aws:accountId}-${sls:stage}
+
+package:
+  patterns:
+    - "!**"
+    - handler.py
+    - static-web/**
+
+functions:
+  uploadImage:
+    handler: handler.lambda_handler
+    events:
+      - http:
+          path: /
+          method: post
+          cors: true
+
+  showForm:
+    handler: handler.show_form
+    events:
+      - http:
+          path: /
+          method: get
+
+resources:
+  Resources:
+    ResultsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:custom.tableName}
+        AttributeDefinitions:
+          - AttributeName: id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: id
+            KeyType: HASH
+        ProvisionedThroughput:
+          ReadCapacityUnits: 1
+          WriteCapacityUnits: 1
+
+    UploadBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:custom.bucketName}
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+
+  Outputs:
+    ResultsTableName:
+      Description: DynamoDB table with the Hugging Face results
+      Value: !Ref ResultsTable
+    UploadBucketName:
+      Description: S3 bucket with the uploaded images
+      Value: !Ref UploadBucket
