@@ -97,11 +97,13 @@ with AWS S3 through boto3. I tried to keep the code simple and readable rather t
   that author, and `quote BUCKET --inspire "Nelson Mandela" --save` also saves the quote as a `.json`
   object in the bucket (`quotes/nelson-mandela/<id>.json`)
 - **Configuration** through a `.env` file (credentials are never stored in the code)
-- **VPC infrastructure (argparse script):** `python vpc_manager.py create --vpc-name my-vpc` creates
-  a VPC with a Name tag, an Internet Gateway attached to it, one public and one private subnet with
-  their own route tables, and a `0.0.0.0/0` route to the Internet Gateway in the public one. All
-  CIDR blocks are checked with `ipaddress` first. `python vpc_manager.py destroy --vpc-name my-vpc`
-  finds everything by name and deletes it in the order AWS requires (see
+- **VPC infrastructure (argparse script):** `python vpc_manager.py create --vpc-name my-vpc
+  --public-subnets N --private-subnets M` creates a VPC with a Name tag, an Internet Gateway, N
+  public and M private subnets (at most 200 together, the AWS default limit) with CIDR blocks
+  calculated by `ipaddress` and spread over the Availability Zones, one shared route table per
+  kind (`0.0.0.0/0` → Internet Gateway only in the public one) and an optional NAT gateway
+  (`--nat`). `--dry-run` shows the plan, `list` shows what exists, and `destroy` finds everything by
+  name and deletes it in the order AWS requires (see
   [VPC infrastructure with argparse](#vpc-infrastructure-with-argparse))
 - **Logging** of every operation, with a `--verbose` mode for debugging
 - **Readable errors** instead of Python tracebacks (e.g. `ERROR: The bucket does not exist. (NoSuchBucket)`)
@@ -768,8 +770,8 @@ s3-manager/
 │   ├── html_demo_site/  # source of github.com/do-community/html_demo_site (MIT) for main.py host
 │   └── react-app/     # the React demo (Vite): npm install && npm run build -> dist/
 ├── main.py            # python main.py ... runs the same CLI as the s3-manager command
-├── vpc_manager.py     # standalone argparse script: create / destroy a VPC with public + private subnet
-│                      # (validate_cidrs, create_infrastructure, destroy_infrastructure, ...)
+├── vpc_manager.py     # standalone argparse script: create / list / destroy a VPC with N public +
+│                      # M private subnets (plan_subnets, create_infrastructure, list_vpcs, ...)
 ├── tests/             # pytest unit tests for each module and the CLI (no AWS account needed)
 ├── .env.example       # template for the .env file
 ├── pyproject.toml     # project metadata and dependencies
@@ -801,7 +803,8 @@ cli.bucket_create()  →  client.init_client()  →  buckets.create_bucket(clien
 Creating the client does not connect to AWS yet. Each method call (for example
 `client.create_bucket(...)`) becomes one signed HTTPS request to the S3 API, and the response
 comes back as a Python dict. Because many storage services implement the same API, setting
-`endpoint_url` is enough to use MinIO or LocalStack instead of AWS.
+`endpoint_url` is enough to use MinIO or LocalStack instead of AWS. An optional
+`config=botocore.config.Config(...)` is passed on to boto3; `vpc_manager.py` uses it for more retries.
 
 ### A few S3 details I had to handle
 
@@ -1436,59 +1439,149 @@ works without credentials.
 ### VPC infrastructure with argparse
 
 `vpc_manager.py` is a separate script, written with `argparse` instead of Typer because the
-assignment asks for it. It reuses `client.init_client(region, service="ec2")`, so the same `.env`
-credentials work (including `AWS_SESSION_TOKEN` for AWS Academy). The IAM user needs EC2/VPC
-permissions (e.g. `AmazonVPCFullAccess`).
+assignment asks for it. It reuses `client.init_client(region, service="ec2", config=...)`, so the
+same `.env` credentials work (including `AWS_SESSION_TOKEN` for AWS Academy). The IAM user needs
+EC2/VPC permissions (e.g. `AmazonVPCFullAccess`).
 
 ```bash
-# create (CIDRs are optional, these are the defaults)
-python vpc_manager.py create --vpc-name my-vpc --vpc-cidr 10.0.0.0/16 \
-    --public-cidr 10.0.1.0/24 --private-cidr 10.0.2.0/24 [--az us-east-1a] [--region us-east-1]
+# 3 public + 3 private subnets, spread over all available Availability Zones
+python vpc_manager.py create --vpc-name my-vpc --public-subnets 3 --private-subnets 3
 
-# delete everything again
+# only show what would be created (no create call is sent to AWS)
+python vpc_manager.py create --vpc-name my-vpc --public-subnets 3 --private-subnets 4 --dry-run
+
+# every option: smaller /26 subnets in the first 2 zones, plus a NAT gateway for the private ones
+python vpc_manager.py create --vpc-name my-vpc --vpc-cidr 10.0.0.0/16 \
+    --public-subnets 2 --private-subnets 4 --subnet-prefix 26 --az-count 2 --nat [--region us-east-1]
+
+# show the VPCs this script created and their subnets
+python vpc_manager.py list [--vpc-name my-vpc]
+
+# delete everything again (NAT gateway and Elastic IP included)
 python vpc_manager.py destroy --vpc-name my-vpc
 
 # -v before the action shows debug logs
 python vpc_manager.py -v create --vpc-name my-vpc
 ```
 
-**What `create` builds** (every resource is tagged `Name=...` and `ManagedBy=vpc_manager`):
+| `create` argument | Default | Meaning |
+|---|---|---|
+| `--vpc-name NAME` | required | Name tag of the VPC; other resources are named after it |
+| `--vpc-cidr CIDR` | `10.0.0.0/16` | IPv4 block of the VPC, `/16`–`/28` |
+| `--public-subnets N` | `1` | number of public subnets (0 or more) |
+| `--private-subnets M` | `1` | number of private subnets (0 or more) |
+| `--subnet-prefix PREFIX` | `24` | size of each subnet (`24` or `/24` = 256 addresses, 251 usable) |
+| `--az AZ` | – | put every subnet in this one zone |
+| `--az-count K` | all zones | spread the subnets over the first K available zones (not together with `--az`) |
+| `--nat` | off | NAT gateway + Elastic IP so private subnets can reach the internet (billed per hour) |
+| `--dry-run` | off | print the plan (names, CIDRs, zones, route tables) and stop |
+| `--region REGION` | `AWS_REGION` or `us-east-1` | region of the VPC |
+
+**What `create` builds** (every resource is tagged `Name=...` and `ManagedBy=vpc_manager`, subnets
+also `Tier=public|private`), e.g. for `--public-subnets 2 --private-subnets 3 --nat` in a region
+with zones a and b:
 
 ```text
 VPC my-vpc (10.0.0.0/16, DNS hostnames on)
 ├── Internet Gateway my-vpc-igw (attached)
-├── my-vpc-public-subnet  (10.0.1.0/24, public IP on launch) ── my-vpc-public-rt:  local + 0.0.0.0/0 → IGW
-└── my-vpc-private-subnet (10.0.2.0/24)                      ── my-vpc-private-rt: local only
+├── my-vpc-public-1   10.0.0.0/24  us-east-1a  public IP on launch ─┐
+├── my-vpc-public-2   10.0.1.0/24  us-east-1b  public IP on launch ─┴─ my-vpc-public-rt:  local + 0.0.0.0/0 → IGW
+├── my-vpc-private-1  10.0.2.0/24  us-east-1a ─┐
+├── my-vpc-private-2  10.0.3.0/24  us-east-1b ─┼─ my-vpc-private-rt: local (+ 0.0.0.0/0 → NAT with --nat)
+├── my-vpc-private-3  10.0.4.0/24  us-east-1a ─┘
+└── NAT gateway my-vpc-nat + Elastic IP my-vpc-nat-eip (only with --nat, inside my-vpc-public-1)
 ```
 
-Both subnets go into the same Availability Zone: `--az`, or the first available one in the region.
+- **CIDR blocks** are calculated by `plan_subnets()`: `ipaddress.ip_network(vpc).subnets(new_prefix=24)`
+  cuts the VPC into equal blocks, public subnets take the first ones, private subnets the next ones.
+  So they never overlap and are always inside the VPC.
+- **Availability Zones**: `assign_zones()` goes round-robin, separately for public and private, so
+  `public-1` and `private-1` are in the same zone (a typical "one public + one private subnet per
+  zone" layout). Using several zones means the network keeps working if one zone goes down.
+- **Shared route tables**: all public subnets use `my-vpc-public-rt`, all private ones
+  `my-vpc-private-rt`. One route table per subnet would also hit the AWS default limit of
+  200 route tables per VPC. A kind with 0 subnets gets no route table.
+- **Many requests**: 200 subnets mean about 500 API calls in a row, so the EC2 client uses
+  botocore's `standard` retry mode with 10 attempts; throttling errors (`RequestLimitExceeded`) are
+  retried with backoff instead of stopping the script halfway.
+
 A VPC with the same name that was created by the script is refused, because `destroy` finds the
 VPC by its name. If AWS fails halfway, the error message suggests running `destroy`, which also
 cleans up a half-created setup.
 
-**CIDR validation (bonus).** Before any AWS call, `validate_cidrs()` uses
-`ipaddress.ip_network(cidr, strict=True)` on all three blocks and rejects:
+**Validation before any AWS call.** `main()` checks everything first, so a bad request creates
+nothing (argparse error, exit code 2):
 
-- text that is not a network, and blocks with host bits set (`10.0.0.1/16` instead of `10.0.0.0/16`)
-- IPv6 blocks and prefixes outside AWS's `/16`–`/28` range
-- a subnet that is not inside the VPC (`subnet_of`) and two subnets that overlap (`overlaps`)
+- the counts are whole numbers ≥ 0, and **public + private is between 1 and 200** — 200 subnets per
+  VPC is the AWS default quota; more is possible only after asking AWS Support for an increase
+- the VPC CIDR is a valid IPv4 network (`strict=True` rejects host bits, e.g. `10.0.0.1/16`) with a
+  prefix between `/16` and `/28`; a public (non-RFC 1918) range only gives a warning
+- the subnet prefix is between the VPC's prefix and `/28`, and the VPC has room for that many
+  subnets of that size, e.g. `VPC 10.0.0.0/20 fits only 16 /24 subnets, 20 requested. Use
+  --subnet-prefix 25 or a bigger --vpc-cidr.`
+- `--nat` needs at least one public subnet (the NAT gateway lives there) and one private subnet
+- `--az` and `--az-count` can't be used together, `--az-count` is ≥ 1 (and not more than the zones
+  the region has — this one is checked with `describe_availability_zones`)
 
-A public (non-RFC 1918) VPC range only gives a warning. Errors are shown by argparse
-(`error: VPC CIDR '10.0.0.1/16' is not valid: 10.0.0.1/16 has host bits set`, exit code 2).
+#### Public vs private subnets
+
+AWS has no "public" switch on a subnet. What makes a subnet public or private is its **route
+table**:
+
+| | Public subnet | Private subnet |
+|---|---|---|
+| Route `0.0.0.0/0` | → Internet Gateway | none (or → NAT gateway) |
+| Public IP for new instances | yes (`MapPublicIpOnLaunch`) | no, private IP only |
+| Reachable from the internet | yes, if the security group allows it | no |
+| Can reach the internet | yes, directly | only through a NAT gateway (outgoing only), otherwise no |
+| Typical use | load balancers, bastion hosts, NAT gateways, public web servers | databases, application servers, internal services |
+
+Both kinds always have the `local` route, so instances in public and private subnets of the same
+VPC can talk to each other. The usual design puts only the entry points in public subnets and
+everything else in private ones, which keeps the attack surface small. A **NAT gateway** sits in a
+public subnet with an Elastic IP; private instances send outgoing traffic (OS updates, API calls)
+to it and it forwards it through the Internet Gateway, but nobody outside can open a connection to
+them. It is billed per hour plus per GB, which is why `--nat` is off by default — run `destroy`
+soon after testing.
+
+#### Compared with the lecture script
+
+The lecture's `lecture_8/main.py` has the same building blocks, with hard-coded values and no
+argparse. Where they live here:
+
+| Lecture function | `vpc_manager.py` |
+|---|---|
+| `list_vpcs()` | `list_vpcs(ec2, name=None)` + `list` action (only this script's VPCs, with subnets) |
+| `create_vpc()` (fixed `10.0.0.0/16`), `add_name_tag()` | `create_vpc(ec2, name, cidr)` — `--vpc-cidr`, Name tag sent with `TagSpecifications` |
+| `create_or_get_igw()`, `attach_igw_to_vpc()` | `create_internet_gateway()` (create + attach) |
+| `create_subnet(vpc_id, cidr_block, subnet_name)` | `create_subnet(ec2, vpc_id, subnet)` — CIDR and zone come from `plan_subnets()` / `assign_zones()` |
+| `create_route_table_with_route()` | `create_route_table(..., "public", igw_id=...)` |
+| `create_route_table_without_route()` | `create_route_table(..., "private")` (or `nat_id=...` with `--nat`) |
+| `associate_route_table_to_subnet()` | `associate_route_table_to_subnet()` |
+| `enable_auto_public_ips(subnet_id, action)` | `enable_auto_public_ips()` (public subnets only) |
+
+In the lecture script the subnet CIDRs (`10.22.9.0/24`, `10.22.14.0/24`) are typed by hand, AWS
+picks the zone, and the VPC ID is hard-coded. Here the blocks are calculated for any N, checked
+before AWS is called, and everything can be deleted again with `destroy`.
 
 **Why `destroy` deletes in this order.** AWS refuses to delete something that another resource
 still depends on and answers with `DependencyViolation`. So for every VPC with the Name tag and
 `ManagedBy=vpc_manager`:
 
-1. detach the Internet Gateway from the VPC (`detach_internet_gateway`)
-2. delete the Internet Gateway (`delete_internet_gateway`)
-3. delete the subnets, which also removes their route table associations, then the custom route
+1. delete the NAT gateways (`delete_nat_gateway`) and wait until they are gone
+   (`nat_gateway_deleted` waiter, about a minute)
+2. release their Elastic IPs (`release_address`), plus any Elastic IP tagged `my-vpc-nat-eip` that a
+   failed `create` left behind — the Internet Gateway can't be detached while the VPC still has
+   a mapped public address, and an unused Elastic IP keeps costing money
+3. detach the Internet Gateway from the VPC (`detach_internet_gateway`)
+4. delete the Internet Gateway (`delete_internet_gateway`)
+5. delete the subnets, which also removes their route table associations, then the custom route
    tables (the main route table is skipped, AWS deletes it with the VPC)
-4. delete the VPC; its default security group and network ACL go with it
+6. delete the VPC; its default security group and network ACL go with it
 
 The `ManagedBy` tag means `destroy` never touches a VPC the script did not create, even with the
-same name. Missing pieces (no IGW, no subnets) are skipped, so it also works after a failed
-`create`. If something else still lives in the VPC (an EC2 instance, a NAT gateway), the script
+same name. Missing pieces (no NAT, no IGW, no subnets) are skipped, so it also works after a failed
+`create`. If something else still lives in the VPC (an EC2 instance, a load balancer), the script
 stops with a clear `DependencyViolation` message.
 
 ### Logging and errors
@@ -1627,14 +1720,22 @@ What is covered:
   confidences, `.JPG` processed, `.mp4` starting a job with the SNS topic and role, other files
   skipped, a finished video job read page by page (`NextToken`) and saved as a summary, a failed job
   not saved, `make_item()` on nested data, and the summary's order
-- `vpc_manager.py` (`tests/test_vpc.py`, fake EC2 client): CIDR validation (valid defaults; text,
-  host bits, `/33`, IPv6, `/8`, `/29`, subnet outside the VPC, overlapping subnets rejected), every
-  resource created and tagged, only the public route table routing `0.0.0.0/0` to the IGW, the AZ
-  from `--az` or the first available one, an existing name refused; `destroy` calls in the safe
-  order (detach IGW → delete IGW → subnets → route tables → VPC), the main route table kept,
-  leftover associations removed, a partial setup, only `ManagedBy=vpc_manager` VPCs searched;
-  argparse errors (no action, no `--vpc-name`, bad CIDR → exit 2 before any AWS call),
-  `DependencyViolation` and "not found" messages
+- `vpc_manager.py` (`tests/test_vpc.py`, fake EC2 client): argparse types (counts ≥ 0, `--az-count`
+  ≥ 1, `24` and `/24`); `plan_subnets()` (default 1 + 1, N + M sequential blocks inside the VPC that
+  never overlap, only public / only private, exactly 200 allowed, 201 and 0 rejected, `--subnet-prefix`,
+  "fits only 16 /24 subnets" with a suggested prefix, prefix out of range, bad VPC CIDRs: text, host
+  bits, `/33`, IPv6, `/8`); round-robin zones per kind, `--az-count` more than the region has;
+  `create` (CIDR + zone sent per subnet, public IPs only on public subnets, every resource tagged
+  incl. `Tier`, two shared route tables with the right associations, no table for a kind with 0
+  subnets, 200 subnets → 2 route tables, `--nat`: Elastic IP, NAT in the first public subnet,
+  waiter, private route → NAT; `--nat` without private subnets and an existing name refused);
+  `list_vpcs()` (sorted subnets, tier from the tag or `MapPublicIpOnLaunch`, filters); `destroy`
+  (NAT deleted and Elastic IPs incl. a leaked one released before the IGW is detached, only
+  pending/available NATs, safe order, main route table kept, leftover associations, partial setup,
+  only `ManagedBy=vpc_manager` VPCs); CLI (11 bad `create` argument sets → exit 2 before any AWS
+  call, the 200-limit message, retry config passed to `init_client`, `--dry-run` creates nothing and
+  with `--az` sends no request at all, created IDs printed, `list` output, `DependencyViolation` and
+  "not found" messages); `init_client(config=...)` passed to `boto3.client`
 
 I also tested all commands manually against a real AWS account.
 

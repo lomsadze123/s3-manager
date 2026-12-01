@@ -14,13 +14,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_REGION = "us-east-1"
 
 
-def init_client(region=None, service="s3"):
+def init_client(region=None, service="s3", config=None):
     """Create a boto3 client (S3 by default) using settings from the environment / .env file.
 
     region overrides AWS_REGION, e.g. to create a bucket in another region. A create_bucket
     request should be sent to the endpoint of the bucket's region, otherwise S3 can answer with
     IllegalLocationConstraintException, so the client is created for that region.
     service is another AWS service, e.g. "lambda" or "sts"; S3_ENDPOINT_URL is only used for S3.
+    config is an optional botocore.config.Config, e.g. more retries for scripts that send many
+    requests in a row (vpc_manager.py creates up to 200 subnets).
 
     Environment variables:
         AWS_ACCESS_KEY_ID      - access key (required unless using an AWS profile)
@@ -45,6 +47,7 @@ def init_client(region=None, service="s3"):
         aws_session_token=os.getenv("AWS_SESSION_TOKEN") or None,
         region_name=region,
         endpoint_url=endpoint_url,
+        config=config,
     )
 
 
