@@ -4,6 +4,9 @@
 # Secrets - never commit real credentials
 .env
 
+# Private SSH keys written by ec2_manager.py launch (<name>-key.pem)
+*.pem
+
 # Python cache files
 __pycache__/
 *.pyc

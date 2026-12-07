@@ -119,6 +119,12 @@ with AWS S3 through boto3. I tried to keep the code simple and readable rather t
   (`--nat`). `--dry-run` shows the plan, `list` shows what exists, and `destroy` finds everything by
   name and deletes it in the order AWS requires (see
   [VPC infrastructure with argparse](#vpc-infrastructure-with-argparse))
+- **EC2 instance (argparse script):** `python ec2_manager.py launch --name web1 --vpc-id vpc-...
+  --subnet-id subnet-...` checks both IDs with AWS, finds the newest official Amazon Linux 2023
+  AMI, creates a key pair (`web1-key.pem`, permissions `0400`) and a security group that allows SSH
+  only from your external IP (or `--custom-ssh-ip`), launches the instance, waits until it runs and
+  connects to port 22 with `socket`. AWS errors are shown as one readable line with a hint, and
+  `terminate` removes everything again (see [EC2 instance with argparse](#ec2-instance-with-argparse))
 - **Logging** of every operation, with a `--verbose` mode for debugging
 - **Readable errors** instead of Python tracebacks (e.g. `ERROR: The bucket does not exist. (NoSuchBucket)`)
 - Works with any S3-compatible service through an optional endpoint URL
@@ -829,6 +835,8 @@ s3-manager/
 │                      # M private subnets (plan_subnets, create_infrastructure, list_vpcs, ...)
 ├── myauto_manager.py  # standalone argparse script: download myauto.ge photos, upload them to S3
 │                      # recursively, show the Rekognition results (auto_page_n, upload_to_s3, ...)
+├── ec2_manager.py     # standalone argparse script: launch / terminate an Amazon Linux 2023 instance
+│                      # in an existing VPC + subnet, .pem 0400, SSH from your IP, port 22 check
 ├── tests/             # pytest unit tests for each module and the CLI (no AWS account needed)
 ├── .env.example       # template for the .env file
 ├── pyproject.toml     # project metadata and dependencies
@@ -1893,6 +1901,144 @@ same name. Missing pieces (no NAT, no IGW, no subnets) are skipped, so it also w
 `create`. If something else still lives in the VPC (an EC2 instance, a load balancer), the script
 stops with a clear `DependencyViolation` message.
 
+### EC2 instance with argparse
+
+`ec2_manager.py` launches one EC2 instance into a VPC and subnet that already exist (for example
+the ones `vpc_manager.py create` made) and checks that SSH really answers. Like `vpc_manager.py` it
+uses `argparse` and `client.init_client(region, service="ec2", config=...)`, so the same `.env`
+credentials work, and it imports `RETRY_CONFIG`, `positive_int` and `vpc_filter` from
+`vpc_manager.py` instead of copying them. No new dependency is needed (`requests` is already used).
+
+```bash
+# find a VPC and a PUBLIC subnet (route 0.0.0.0/0 -> Internet Gateway)
+python vpc_manager.py list
+
+# check everything and show the plan, create nothing
+python ec2_manager.py launch --name web1 --vpc-id vpc-0123456789abcdef0 \
+    --subnet-id subnet-0123456789abcdef0 --dry-run
+
+# launch it (SSH allowed from your external IP)
+python ec2_manager.py launch --name web1 --vpc-id vpc-0123456789abcdef0 \
+    --subnet-id subnet-0123456789abcdef0
+
+# allow SSH from another IP or network instead
+python ec2_manager.py launch --name web1 --vpc-id ... --subnet-id ... --custom-ssh-ip 198.51.100.0/24
+
+# connect, then remove the instance, security group, key pair and .pem
+ssh -i web1-key.pem ec2-user@<public ip>
+python ec2_manager.py terminate --name web1
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--name NAME` | required | Name tag of the instance; also `NAME-key` (key pair + `NAME-key.pem`) and `NAME-ssh-sg` |
+| `--vpc-id ID` | required | VPC to launch into, `vpc-` + 8 or 17 hex characters |
+| `--subnet-id ID` | required | subnet of that VPC; must be public for the port 22 check |
+| `--custom-ssh-ip IP[/PREFIX]` | your external IP `/32` | who may connect to port 22; a bare IP becomes `/32` |
+| `--arch` | `x86_64` | `x86_64` or `arm64` (AMI architecture) |
+| `--instance-type` | `t3.micro` / `t4g.micro` | must match `--arch` |
+| `--key-dir DIR` | current folder | where the `.pem` file is written |
+| `--ssh-timeout SECONDS` | `180` | how long to wait for port 22 |
+| `--dry-run` | off | validate and show the plan only |
+| `--region` | `AWS_REGION` or `us-east-1` | region of the VPC |
+| `-v` / `--verbose` | off | debug logs and the full traceback of an error |
+
+Example output:
+
+```text
+INFO VPC vpc-0123456789abcdef0 found (10.0.0.0/16)
+INFO Subnet subnet-0123456789abcdef0 found (10.0.0.0/24, us-east-1a)
+INFO Latest Amazon Linux 2023 AMI: ami-0... (al2023-ami-2023.6.20241121.0-kernel-6.1-x86_64)
+INFO Your external IP address is 203.0.113.7 (from https://checkip.amazonaws.com)
+...
+Instance 'web1' launched:
+  instance_id      i-0...
+  ami              ami-0... (al2023-ami-2023.6.20241121.0-kernel-6.1-x86_64, created 2024-11-21)
+  instance_type    t3.micro
+  subnet           subnet-0... (10.0.0.0/24, us-east-1a, public, 0.0.0.0/0 -> igw-0...)
+  public_ip        3.85.10.20
+  security_group   sg-0... (22/tcp from 203.0.113.7/32)
+  key_file         web1-key.pem (0400)
+Checking port 22 on 3.85.10.20 (up to 180s) ...
+Port 22 reachable: SSH-2.0-OpenSSH_8.7
+Connect with: ssh -i web1-key.pem ec2-user@3.85.10.20
+```
+
+**What `launch` does, step by step:**
+
+1. **Validate the IDs.** First only the format, as an argparse `type` (`aws_id("vpc")`), so a typo
+   like `vpc-xyz` stops with exit code 2 before any request. Then with AWS: `describe_vpcs(VpcIds=[...])`
+   and `describe_subnets(SubnetIds=[...])` (both must be `available`), the subnet's `VpcId` must be
+   the given VPC, and the subnet needs a free IP address. A wrong ID comes back from AWS as
+   `InvalidVpcID.NotFound` / `InvalidSubnetID.NotFound`.
+2. **Public subnet?** `internet_gateway_route()` reads the subnet's route table (its own
+   association, otherwise the VPC's main table) and looks for an active `0.0.0.0/0 → igw-...` route.
+   Without it only a warning is shown — the instance can still be launched, but nobody on the
+   internet can reach port 22.
+3. **Latest Amazon Linux 2023 AMI.** "Amazon Linux 3" is the third generation, officially called
+   Amazon Linux 2023. AMI IDs are different in every region and change with every release, so they
+   are never hard-coded: `describe_images(Owners=["amazon"], Filters=[name
+   "al2023-ami-2023.*-kernel-*-x86_64", architecture, available, ebs, hvm])` and the image with the
+   newest `CreationDate` wins. `Owners=["amazon"]` matters: anyone can publish an AMI with a
+   similar name, but only AWS publishes as `amazon`. The `minimal` variant is skipped.
+4. **SSH source IP.** `get_external_ip()` asks `https://checkip.amazonaws.com` (fallback
+   `https://api.ipify.org`), which answer with the public IP the internet sees — not the local
+   `192.168.x.x` address of the laptop, which AWS never sees because of the home router's NAT. The
+   answer is checked with `ipaddress.IPv4Address`. `--custom-ssh-ip` skips the lookup.
+5. **Key pair + `.pem`.** `create_key_pair(KeyType="rsa", KeyFormat="pem")` returns the private key
+   only once. `save_private_key()` writes it with `os.open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)`
+   — `O_EXCL` never overwrites an existing file and the key is never readable by others, not even
+   for a moment — and then `os.chmod(path, 0o400)`: read-only for the owner. `ssh` refuses a key
+   that others can read (`UNPROTECTED PRIVATE KEY FILE!`). `*.pem` is in `.gitignore`.
+6. **Security group** in the VPC with one ingress rule: TCP 22 from `<ip>/32` only.
+7. **`run_instances`** with a network interface in the subnet (`AssociatePublicIpAddress: True`,
+   so it also works in a subnet without auto-assigned public IPs), the key pair, the security
+   group, IMDSv2 required, and `Name` + `ManagedBy=ec2_manager` tags on the instance and its volume.
+8. **Wait until active.** The `instance_running` waiter polls `describe_instances` every 5 s, then
+   the public IP is read.
+9. **Port 22 check with `socket`.** `running` only means the VM has started; sshd needs a few more
+   seconds. `wait_for_port()` calls `socket.create_connection((ip, 22), timeout=5)` every 5 s until
+   `--ssh-timeout`. sshd greets each connection with a line like `SSH-2.0-OpenSSH_8.7`, which is
+   read with `recv()` and printed — proof that it is really SSH answering, not just an open port.
+
+**Rollback.** If a step after the first create fails (no capacity, wrong instance type, permission
+denied on `RunInstances`, Ctrl+C while waiting), `rollback()` removes what was already created,
+newest first: instance (and waits until it is terminated), security group, key pair, `.pem`. Only
+the port 22 check is not rolled back: the instance is running and may just need more time, so the
+script prints the `ssh` command and the `terminate` command and exits with code 1.
+
+**`terminate`** finds everything by name and the `ManagedBy=ec2_manager` tag, so it never deletes
+something it did not create: terminate the instance and wait (`instance_terminated`) — a security
+group can't be deleted while an instance uses it — then delete the security group (retrying
+`DependencyViolation` while the network interface is still detaching), the key pair and the local
+`.pem` (only when the key pair was found, never an unrelated file).
+
+**Errors.** Every boto3 call can raise `botocore.exceptions.ClientError`; `main()` catches it with
+`try`/`except` and `format_aws_error()` prints one line with the AWS error code, a short label and a
+hint instead of a traceback (the full traceback only with `-v`):
+
+```text
+Error [InvalidSubnetID.NotFound] Invalid ID: The subnet ID 'subnet-0123456789abcdef0' does not exist (DescribeSubnets)
+  Hint: Check the ID and --region (python vpc_manager.py list shows your VPCs).
+
+Error [UnauthorizedOperation] Permission denied: You are not authorized to perform this operation (RunInstances)
+  Hint: Your IAM user/role is not allowed to do this. In AWS Academy only some actions, regions and instance types are allowed.
+```
+
+| AWS error code | Label | Typical cause |
+|---|---|---|
+| `UnauthorizedOperation`, `AccessDenied*` | Permission denied | IAM policy / AWS Academy lab limits (the long "Encoded authorization failure message" is cut off) |
+| `InvalidVpcID.NotFound` / `.Malformed`, `InvalidSubnetID.*` | Invalid ID | typo, or the ID is in another region |
+| `AuthFailure`, `InvalidClientTokenId` | Invalid credentials | wrong keys in `.env` |
+| `ExpiredToken`, `RequestExpired` | Session expired | AWS Academy session over, copy new credentials |
+| `InvalidKeyPair.Duplicate`, `InvalidGroup.Duplicate` | Already exists | the name was used before, run `terminate` |
+| `InsufficientInstanceCapacity`, `Unsupported` | No capacity / Not supported | instance type not available in that zone |
+| `VcpuLimitExceeded`, `InstanceLimitExceeded` | Quota reached | too many running instances |
+| `InvalidParameterValue`, `InvalidParameterCombination` | Invalid parameter | e.g. `t3.micro` with `--arch arm64` |
+
+Other problems get a plain `Error: ...` line: a waiter that gave up, no credentials,
+no network, a subnet in another VPC, an existing `.pem`, no external IP found.
+
 ### Logging and errors
 
 Every module creates its own logger with `logging.getLogger(__name__)`. Logging is configured only
@@ -2077,6 +2223,21 @@ What is covered:
   `Decimal` numbers, only `LINE` text, no `ResponseMetadata`), a URL-encoded key decoded, non-images
   skipped, an unreadable image saved with `error`, a failing image raised after the other images
   were saved, and `serverless.yml` using the table name `rekognitionAnalysesDB` and all three suffixes
+- `ec2_manager.py` (`tests/test_ec2_manager.py`, fake EC2 client, patched `requests.get`, `socket`
+  and `time`): argparse types (VPC / subnet ID format, a subnet ID passed as `--vpc-id`, IP → `/32`,
+  CIDR with host bits and IPv6 rejected, bad names); the VPC and subnet checked with AWS (not
+  available, subnet in another VPC, no free IP, `InvalidVpcID.NotFound` passed on); public vs private
+  subnet from the route table (own association, main table fallback, NAT only, blackhole route);
+  newest AL2023 image with `Owners=["amazon"]` and the arch filter, `minimal` skipped, none found;
+  external IP with fallback service and a non-IP answer refused; `.pem` saved with mode `0400`, an
+  existing file never overwritten, the AWS key pair deleted when the file can't be written; one
+  ingress rule 22/tcp from the given CIDR, the group deleted if the rule fails; `run_instances`
+  arguments and tags; port 22 retried until the SSH banner comes and a timeout; rollback after a
+  failed `run_instances` / waiter; `terminate` order (instance → wait → security group → key pair →
+  `.pem`), an unrelated `.pem` kept, `DependencyViolation` retried; readable errors (permission
+  denied without the encoded blob, invalid ID, unknown code, waiter, no credentials); CLI (8 bad
+  argument sets → exit 2 before any AWS call, launch output and `ssh` command, `--dry-run` creates
+  nothing, port timeout keeps the instance, AWS errors → exit 1 without traceback, `terminate`)
 
 I also tested all commands manually against a real AWS account.
 
